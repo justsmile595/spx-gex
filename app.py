@@ -7,10 +7,8 @@ from streamlit_autorefresh import st_autorefresh
 st.set_page_config(page_title="SPX GEX Live", layout="wide")
 st.title("⚡ منصة تحليل GEX والسيولة (فوري - Polygon)")
 
-# مفتاح الـ API مدمج جاهز
 API_KEY = "KdaPiFkG1l6_jmNZCT0VviYopzdaDfij"
 
-# الشريط الجانبي
 with st.sidebar:
     st.header("إعدادات التحليل")
     ticker_symbol = st.selectbox("المؤشر / السهم", ["I:SPX", "SPY", "QQQ"])
@@ -18,22 +16,31 @@ with st.sidebar:
     strike_range = st.slider("نطاق السترايكات (± نقطة)", 50, 200, 100, step=25)
     refresh_sec = st.selectbox("تحديث تلقائي كل (ثانية)", [0, 30, 60, 120], index=2)
 
-# تفعيل التحديث التلقائي
 if refresh_sec > 0:
     st_autorefresh(interval=refresh_sec * 1000, key="gex_refresh")
 
-# دالة جلب السعر الحالي
+# دالة جلب السعر الحالي مع بديل احتياطي
 def get_spot_price(symbol, key):
     if symbol.startswith("I:"):
         url = f"https://api.polygon.io/v3/snapshot/indices?ticker.any_of={symbol}&apiKey={key}"
         res = requests.get(url).json()
-        return res['results'][0]['value']
+        if "results" in res and len(res["results"]) > 0 and "value" in res["results"][0]:
+            return res["results"][0]["value"]
     else:
         url = f"https://api.polygon.io/v2/last/trade/{symbol}?apiKey={key}"
         res = requests.get(url).json()
-        return res['results']['p']
+        if "results" in res and "p" in res["results"]:
+            return res["results"]["p"]
 
-# دالة جلب سلسلة عقود الأوبشن الفورية (Snapshot)
+    # بديل احتياطي (آخر إغلاق) في حال الباقة ما تدعم الفوري للمؤشر
+    fallback_url = f"https://api.polygon.io/v2/aggs/ticker/{symbol}/prev?apiKey={key}"
+    res_fb = requests.get(fallback_url).json()
+    if "results" in res_fb and len(res_fb["results"]) > 0:
+        return res_fb["results"][0]["c"]
+    
+    raise ValueError(f"رد Polygon للسعر: {res.get('message', res)}")
+
+# دالة جلب سلسلة عقود الأوبشن
 def fetch_polygon_options(symbol, key, expiration=None):
     opt_symbol = symbol.replace("I:", "")
     url = f"https://api.polygon.io/v3/snapshot/options/{opt_symbol}?limit=250&apiKey={key}"
@@ -45,6 +52,8 @@ def fetch_polygon_options(symbol, key, expiration=None):
         res = requests.get(url).json()
         if "results" in res:
             all_results.extend(res["results"])
+        else:
+            raise ValueError(f"رد Polygon للعقود: {res.get('message', res)}")
         next_url = res.get("next_url")
         url = f"{next_url}&apiKey={key}" if next_url else None
         if len(all_results) >= 1000:
@@ -56,7 +65,7 @@ try:
     raw_data = fetch_polygon_options(ticker_symbol, API_KEY, exp_date if exp_date else None)
 
     if not raw_data:
-        st.error("لم يتم العثور على عقود. تأكد من تاريخ الانتهاء أو صلاحية باقة Options في حسابك.")
+        st.error("لم يتم العثور على عقود لهذا التاريخ.")
         st.stop()
 
     rows = []
@@ -77,16 +86,9 @@ try:
             gex = -gex
         liq = vol * last_price * 100
 
-        rows.append({
-            "strike": strike,
-            "type": ctype,
-            "gex": gex,
-            "liq": liq
-        })
+        rows.append({"strike": strike, "type": ctype, "gex": gex, "liq": liq})
 
     df_raw = pd.DataFrame(rows)
-    
-    # تجميع حسب السترايك
     calls = df_raw[df_raw['type'] == 'call'].groupby('strike')[['gex', 'liq']].sum().rename(columns={'gex': 'call_gex', 'liq': 'call_liq'})
     puts = df_raw[df_raw['type'] == 'put'].groupby('strike')[['gex', 'liq']].sum().rename(columns={'gex': 'put_gex', 'liq': 'put_liq'})
     
@@ -96,16 +98,14 @@ try:
 
     df_near = df[(df['strike'] >= spot_price - strike_range) & (df['strike'] <= spot_price + strike_range)].sort_values('strike', ascending=False)
 
-    # استخراج المستويات
     call_wall = df_near.loc[df_near['call_gex'].idxmax(), 'strike']
     put_wall = df_near.loc[df_near['put_gex'].idxmin(), 'strike']
     magnet = df_near.loc[df_near['net_gex'].idxmax(), 'strike']
     top_liq = df_near.loc[df_near['total_liq'].idxmax(), 'strike']
     total_gex = df['net_gex'].sum()
 
-    # الملخص العلوي
     c1, c2, c3, c4, c5, c6 = st.columns(6)
-    c1.metric("السعر الفوري", f"{spot_price:,.2f}")
+    c1.metric("السعر", f"{spot_price:,.2f}")
     c2.metric("حالة السوق", "Positive 🟢" if total_gex > 0 else "Negative 🔴")
     c3.metric("Call Wall 🧱", f"{call_wall:,.0f}")
     c4.metric("Put Wall 🛡️", f"{put_wall:,.0f}")
@@ -114,7 +114,6 @@ try:
 
     st.divider()
 
-    # الجدول الملون
     display_df = df_near[['strike', 'net_gex', 'call_gex', 'put_gex', 'total_liq']].copy()
     for col in ['net_gex', 'call_gex', 'put_gex', 'total_liq']:
         display_df[col] = display_df[col] / 1e6
@@ -136,4 +135,4 @@ try:
     st.dataframe(styled_df, use_container_width=True, height=650, hide_index=True)
 
 except Exception as e:
-    st.error(f"حدث خطأ في جلب البيانات: {e}")
+    st.error(f"تفاصيل الخطأ: {e}")
