@@ -1,6 +1,7 @@
 streamlit
-requests
+yfinance
 pandas
 numpy
+scipy
 matplotlib
 streamlit-autorefresh
